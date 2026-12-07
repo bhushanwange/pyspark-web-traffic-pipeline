@@ -1,13 +1,12 @@
 import os
-import re
-from urllib.parse import urlparse
 import matplotlib.pyplot as plt
-import pandas as pd
 import seaborn as sns
+from pyspark.sql import SparkSession
+from pyspark.sql import functions as F
 
 
 def create_sample_logs(csv_path: str) -> None:
-    """Create a sample web traffic log CSV if none is provided."""
+    """Create a sample web traffic log CSV if none exists."""
     if os.path.exists(csv_path):
         return
 
@@ -21,7 +20,7 @@ def create_sample_logs(csv_path: str) -> None:
         "192.168.1.16,2026-12-07 11:08:19,GET https://example.com/products?page=2 HTTP/1.1,200,Mozilla/5.0 (Windows NT 10.0; Win64; x64)",
         "192.168.1.17,2026-12-07 11:47:50,GET https://example.com/checkout HTTP/1.1,500,Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7)",
         "192.168.1.18,2026-12-07 12:10:05,GET https://example.com/home HTTP/1.1,200,Mozilla/5.0 (Windows NT 10.0; Win64; x64)",
-        "192.168.1.19,2026-12-07 12:55:41,GET https://example.com/blog/pyspark-tips HTTP/1.1,200,bingbot/2.0 (+http://www.bing.com/bingbot.htm)",
+        "192.168.1.19,2026-12-07 12:55:41,GET https://example.com/blog/spark-tips HTTP/1.1,200,bingbot/2.0 (+http://www.bing.com/bingbot.htm)",
         "192.168.1.20,2026-12-07 13:18:27,GET https://example.com/pricing HTTP/1.1,200,Mozilla/5.0 (X11; Linux x86_64)",
         "192.168.1.21,2026-12-07 13:49:02,GET https://example.com/products HTTP/1.1,200,Mozilla/5.0 (Windows NT 10.0; Win64; x64)",
         "192.168.1.22,2026-12-07 14:15:11,GET https://example.com/home HTTP/1.1,200,Mozilla/5.0 (iPhone; CPU iPhone OS 17_2 like Mac OS X)",
@@ -35,90 +34,89 @@ def create_sample_logs(csv_path: str) -> None:
             f.write(line + "\n")
 
 
-def extract_url_path(request_str: str) -> str | None:
-    """Extract clean path from a request string like 'GET https://example.com/home?a=1 HTTP/1.1'."""
-    if not isinstance(request_str, str):
-        return None
-    match = re.search(r"^(?:GET|POST|PUT|DELETE|HEAD|PATCH)\s+(\S+)", request_str.strip())
-    if not match:
-        return None
-    raw_target = match.group(1)
-    parsed = urlparse(raw_target)
-    path = parsed.path if parsed.path else raw_target.split("?")[0].split("#")[0]
-    return path if path else None
-
-
 def main() -> None:
     os.makedirs("output", exist_ok=True)
     log_file = "sample_web_traffic_logs.csv"
     create_sample_logs(log_file)
 
-    # 1. Load log file
-    raw_df = pd.read_csv(
-        log_file,
-        header=None,
-        names=["ip", "raw_timestamp", "request", "status_code", "user_agent"],
+    # 1. Initialize SparkSession and load log files
+    spark = (
+        SparkSession.builder
+        .appName("WebTrafficLogsPipeline")
+        .master("local[*]")
+        .getOrCreate()
+    )
+    spark.sparkContext.setLogLevel("ERROR")
+
+    raw_df = (
+        spark.read
+        .option("header", "false")
+        .csv(log_file)
+        .toDF("ip", "raw_timestamp", "request", "status_code", "user_agent")
     )
 
     # 2. Parse timestamps and extract URL paths
-    raw_df["event_ts"] = pd.to_datetime(
-        raw_df["raw_timestamp"], format="%Y-%m-%d %H:%M:%S", errors="coerce"
+    parsed_df = (
+        raw_df
+        .withColumn("event_ts", F.to_timestamp(F.col("raw_timestamp"), "yyyy-MM-dd HH:mm:ss"))
+        .withColumn("raw_url", F.regexp_extract(F.col("request"), r"^(?:GET|POST|PUT|DELETE|HEAD|PATCH)\s+(\S+)", 1))
+        .withColumn(
+            "url_path",
+            F.regexp_extract(
+                F.regexp_replace(F.col("raw_url"), r"^https?://[^/]+", ""),
+                r"^([^?#]+)",
+                1,
+            ),
+        )
+        .withColumn("status_int", F.col("status_code").cast("int"))
     )
-    raw_df["url_path"] = raw_df["request"].apply(extract_url_path)
-    raw_df["status_int"] = pd.to_numeric(raw_df["status_code"], errors="coerce")
 
     # 3. Filter out bots and erroneous records
-    bot_regex = re.compile(r"(bot|crawler|spider|slurp|curl|wget|headless)", re.IGNORECASE)
-    is_bot = raw_df["user_agent"].fillna("").apply(lambda ua: bool(bot_regex.search(str(ua))))
-
-    clean_df = raw_df[
-        raw_df["event_ts"].notna()
-        & raw_df["url_path"].notna()
-        & (raw_df["url_path"] != "")
-        & raw_df["status_int"].notna()
-        & (raw_df["status_int"] >= 200)
-        & (raw_df["status_int"] < 400)
-        & (~is_bot)
-    ].copy()
+    bot_pattern = r"(?i)(bot|crawler|spider|slurp|curl|wget|headless)"
+    clean_df = (
+        parsed_df
+        .filter(F.col("event_ts").isNotNull())
+        .filter(F.col("url_path").isNotNull() & (F.col("url_path") != ""))
+        .filter(F.col("status_int").isNotNull() & (F.col("status_int") >= 200) & (F.col("status_int") < 400))
+        .filter(~F.col("user_agent").rlike(bot_pattern))
+    )
 
     # 4. Aggregate visits per hour and per page
-    clean_df["hour"] = clean_df["event_ts"].dt.strftime("%Y-%m-%d %H:00")
-
-    hourly_pd = (
-        clean_df.groupby("hour", as_index=False)
-        .size()
-        .rename(columns={"size": "visits"})
-        .sort_values("hour")
+    hourly_sdf = (
+        clean_df
+        .withColumn("hour", F.date_format(F.col("event_ts"), "yyyy-MM-dd HH:00"))
+        .groupBy("hour")
+        .agg(F.count("*").alias("visits"))
+        .orderBy("hour")
     )
 
-    page_pd = (
-        clean_df.groupby("url_path", as_index=False)
-        .size()
-        .rename(columns={"size": "visits"})
-        .sort_values(["visits", "url_path"], ascending=[False, True])
+    page_sdf = (
+        clean_df
+        .groupBy("url_path")
+        .agg(F.count("*").alias("visits"))
+        .orderBy(F.desc("visits"), F.asc("url_path"))
     )
 
-    # 5. Save summary CSVs and plot Seaborn line chart
-    hourly_pd.to_csv("output/visits_per_hour.csv", index=False)
-    page_pd.to_csv("output/visits_per_page.csv", index=False)
+    # 5. Convert results to pandas for seaborn line plot and save CSV
+    hourly_df = hourly_sdf.toPandas()
+    page_df = page_sdf.toPandas()
 
-    print("=== Visits Per Hour ===")
-    print(hourly_pd.to_string(index=False))
-    print("\n=== Visits Per Page ===")
-    print(page_pd.to_string(index=False))
+    hourly_df.to_csv("output/visits_per_hour.csv", index=False)
+    page_df.to_csv("output/visits_per_page.csv", index=False)
 
-    plt.figure(figsize=(9, 4.5))
+    plt.figure(figsize=(10, 6))
     sns.set_style("whitegrid")
-    ax = sns.lineplot(data=hourly_pd, x="hour", y="visits", marker="o", linewidth=2.2)
-    ax.set_title("Web Traffic Visits Per Hour (Bots & Errors Filtered)")
-    ax.set_xlabel("Hour")
-    ax.set_ylabel("Number of Visits")
+    sns.lineplot(data=hourly_df, x="hour", y="visits", marker="o")
+    plt.title("Hourly Visits")
+    plt.xlabel("Hour")
+    plt.ylabel("Visits")
     plt.xticks(rotation=35, ha="right")
     plt.tight_layout()
-    plt.savefig("output/hourly_traffic_lineplot.png", dpi=150)
+    plt.savefig("output/hourly_visits.png", dpi=150)
     plt.close()
 
-    print("\nSaved output/visits_per_hour.csv, output/visits_per_page.csv, and output/hourly_traffic_lineplot.png")
+    spark.stop()
+    print("Pipeline completed: output/visits_per_hour.csv, output/visits_per_page.csv, and output/hourly_visits.png")
 
 
 if __name__ == "__main__":
